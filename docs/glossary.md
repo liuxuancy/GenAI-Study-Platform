@@ -107,6 +107,10 @@
 | Seed | 种子数据 | 每次启动都会执行：补齐测试账号（已存在的不动）；授权表为空时写入默认授权。不覆盖管理员的修改 |
 | Fixture / 演示数据 | 演示数据 | `internal/framework/seed/demo/` 下的 JSON 文件和各模块的 DemoProvider，团队共享同一份展示数据，用 `--reset-demo` 加载 |
 | `--reset-demo` | 重置演示数据 | 启动参数：删除本地数据库，重新建表、写种子数据和演示数据后启动服务，仅限 dev |
+| `course_resource` | 课程资料表 | 只存元数据（归属、名字、大小、发布状态），文件本身在对象存储里 |
+| ObjectKey | 对象路径 | 文件在桶里的位置，后端用 UUID 生成，不返回给前端。和 OriginalName（上传时的文件名）、DisplayName（可改的显示名）是三回事 |
+| ObjectStorage | 对象存储接口 | 课程模块需要的上传、核对、删除、签链接能力，由 `cos.Client` 实现，测试里换成内存版 |
+| Presigned URL | 签名链接 | 后端查完权限后签出的短时链接，默认 15 分钟；谁拿到都能用，所以不写日志 |
 | testutil | 测试脚手架 | `testutil.NewDB(t, 模块...)` 返回一个已建表、已写种子数据的临时库，测试结束自动删除 |
 | AutoMigrate | 自动建表 | GORM 根据结构体自动建表、加字段；不删字段、不改字段名 |
 | WAL | 预写日志模式 | SQLite 的一种模式，读写互不阻塞 |

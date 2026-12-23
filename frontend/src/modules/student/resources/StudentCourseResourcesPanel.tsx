@@ -124,7 +124,14 @@ export function StudentCourseResourcesPanel({ courseId, content = null, canUploa
             {t('courseResources.studentPanel.upload')}
           </Button>
           <span>{t('courseResources.studentPanel.uploadVisibility')}</span>
-          {uploading ? <Progress percent={uploadPercent} size="small" /> : null}
+          {uploading ? (
+            <Progress
+              percent={uploadPercent}
+              size="small"
+              // 100% 只表示发给了后端，后端还要转存到对象存储
+              format={(percent) => ((percent ?? 0) >= 100 ? t('courseResources.uploadModal.processing') : `${percent}%`)}
+            />
+          ) : null}
         </div>
       ) : null}
       <div className={styles.filters}>

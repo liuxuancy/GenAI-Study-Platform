@@ -1,6 +1,7 @@
 package course
 
 import (
+	"errors"
 	"io"
 	"net/http"
 	"strconv"
@@ -47,8 +48,21 @@ func (handler *Handler) uploadCourseResource(ctx *gin.Context, student bool) (an
 	if err != nil {
 		return nil, err
 	}
-	fileHeader, err := ctx.FormFile("file")
+	// 先查权限再收文件，并在读之前限住请求体，免得白收几百 MB
+	maxRequestBytes, err := handler.service.GetResourceUploadLimit(ctx.Request.Context(), principal, courseID, student)
 	if err != nil {
+		return nil, err
+	}
+	ctx.Request.Body = http.MaxBytesReader(ctx.Writer, ctx.Request.Body, maxRequestBytes)
+	fileHeader, err := ctx.FormFile("file")
+	if ctx.Request.MultipartForm != nil {
+		// 大文件会落到临时目录。日志中间件换过 Request，标准库清理的是旧的那个，所以这里自己删
+		defer ctx.Request.MultipartForm.RemoveAll()
+	}
+	if err != nil {
+		if _, isTooLarge := errors.AsType[*http.MaxBytesError](err); isTooLarge {
+			return nil, errs.BadRequest("file exceeds size limit")
+		}
 		return nil, errs.BadRequest("file is required")
 	}
 	file, err := fileHeader.Open()

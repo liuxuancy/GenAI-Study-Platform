@@ -51,20 +51,20 @@ func TestStudentResourceUploadOwnershipAndSharing(t *testing.T) {
 		case http.MethodPut:
 			uploads++
 			data, err := io.ReadAll(request.Body)
-			if err != nil || string(data) != "%PDF" {
+			if err != nil || string(data) != "%PDF-" {
 				t.Errorf("upload body %q, err %v", data, err)
 			}
 			response.Header.Set("x-cos-hash-crc64ecma", strconv.FormatUint(crc64.Checksum(data, crc64.MakeTable(crc64.ECMA)), 10))
 		case http.MethodHead:
-			response.Header.Set("Content-Length", strconv.Itoa(4))
-			response.ContentLength = 4
+			response.Header.Set("Content-Length", strconv.Itoa(5))
+			response.ContentLength = 5
 		default:
 			t.Errorf("unexpected COS method %s", request.Method)
 		}
 		return response, nil
 	})
 	upload := func(principal *access.Principal) (*CourseResourceItem, error) {
-		return service.UploadStudentCourseResource(ctx, principal, c.ID, "notes.pdf", 4, strings.NewReader("%PDF"), UploadCourseResourceInput{})
+		return service.UploadStudentCourseResource(ctx, principal, c.ID, "notes.pdf", 5, strings.NewReader("%PDF-"), UploadCourseResourceInput{})
 	}
 	if _, err := upload(classmate); !errors.Is(err, errs.ErrNotFound) {
 		t.Fatalf("classmate upload error = %v", err)

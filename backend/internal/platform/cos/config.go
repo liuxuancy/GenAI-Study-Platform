@@ -67,12 +67,20 @@ func getenv(key, defaultValue string) string {
 	return defaultValue
 }
 
+// multipartOverheadBytes 表单里除文件外的部分（分隔符、章节等字段）预留的空间。
+const multipartOverheadBytes = 1 << 20
+
+// GetMaxRequestBytes 一次上传请求最多收多少字节：按最宽的那类文件算，具体类型的上限在校验文件时再查。
+func (limits Limits) GetMaxRequestBytes() int64 {
+	return max(limits.DocMaxBytes, limits.ArchiveMaxBytes) + multipartOverheadBytes
+}
+
 // Limits 上传大小与预签名 TTL（环境变量可覆盖）。
 type Limits struct {
-	DocMaxBytes         int64
-	ArchiveMaxBytes     int64
-	PresignTTL          time.Duration
-	DocPreviewEnabled   bool // COS 数据万象 doc-preview；Bucket 需开通且 COS_DOC_PREVIEW_ENABLED=true
+	DocMaxBytes       int64
+	ArchiveMaxBytes   int64
+	PresignTTL        time.Duration
+	DocPreviewEnabled bool // COS 数据万象 doc-preview；Bucket 需开通且 COS_DOC_PREVIEW_ENABLED=true
 }
 
 const (

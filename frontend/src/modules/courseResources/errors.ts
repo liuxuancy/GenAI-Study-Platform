@@ -57,6 +57,10 @@ export function mapCourseResourceError(error: unknown, fallback?: string): strin
     if (error.code === 404) {
       return t('courseResources.notFound')
     }
+    // nginx 直接拦下的超大请求，响应体不是我们的 JSON，只能看状态码
+    if (error.code === 413) {
+      return t('courseResources.sizeLimit')
+    }
     if (error.code === 500) {
       return t('courseResources.serverError')
     }

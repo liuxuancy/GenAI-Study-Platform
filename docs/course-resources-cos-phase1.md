@@ -1,6 +1,6 @@
 # 课程资料 · 腾讯云 COS（阶段 1）
 
-阶段 1 只完成服务端 COS 连通与 Key 约定；业务 API、数据库与前后端 UI 在后续阶段实现。
+记录 COS 配置、对象 Key 约定，以及上传、预览、下载的链路。
 
 ## 环境变量
 
@@ -25,18 +25,16 @@ courses/{courseId}/originals/{uuid}.{ext}
 
 扩展名白名单与 `internal/platform/cos/keys.go` 一致（pdf、office、zip、常见图片等）。
 
-## 后续阶段：后端代理上传（推荐路径）
+## 上传、预览和下载的实际链路
 
-不在浏览器暴露长期密钥；与产品方案一致的安全边界：
+1. **上传**：教师 `POST /api/teacher/courses/:id/resources`，学生给自己的课传 `POST /api/student/courses/:id/resources`（都是 multipart）。后端先查课程归属并限住请求体大小，再校验扩展名、大小和文件头，转存到 COS，`Head` 核对大小后写库。教师传的是草稿，学生传的直接是已发布。
+2. **失败清理**：转存之后任何一步失败，都会删掉刚传的对象；清理不受请求取消影响，失败时记 WARN 日志（带 `object_key`）。
+3. **发布**：`PATCH .../resources/:resourceId/publish`，发布后学生才能看到。
+4. **预览 / 下载**：鉴权后返回短效预签名 URL，图片、Office 和下载由浏览器直连 COS；PDF 预览先走后端转发，失败再直连。PDF 预览的链接至少 30 分钟有效。撤销发布后，已签出的 URL 在到期前仍然有效。预签名 URL 不写日志。
 
-1. **教师** `POST /api/teacher/courses/:id/resources/upload-intent`（阶段 2）：服务端校验课程管理权限，生成 `object_key` 与 DB `PENDING` 记录。
-2. **上传字节**（二选一，阶段 2 选型）：
-   - **A. 后端代理**：`PUT` multipart 到 Gin，服务端流式 `PutObject` 到 COS（实现简单，大文件需注意超时与内存；可配合分片）。
-   - **B. 短效 STS / 预签名 PUT**：仅允许写入刚生成的 `object_key` 前缀；前端直传 COS，完成后调 `complete`。
-3. **完成** `POST .../complete`：服务端 `HeadObject` 校验大小/MIME，状态 → `READY`。
-4. **预览/下载**：经鉴权后返回**短效**预签名 URL 或由 Gin **代理流式下载**（便于即时撤销发布；预签名 URL 在 TTL 内仍可能有效）。
+内容检查只看文件头，能拦住改了扩展名的文件，不等于病毒扫描。
 
-阶段 1 的 `cmd/cos-probe` 与集成测试验证的是服务端 Secret 对 COS 的 Put/Head/Get/Delete 闭环。
+大小上限有两处，要一起改：后端 `COS_DOC_MAX_BYTES` / `COS_ARCHIVE_MAX_BYTES`，nginx `client_max_body_size`（见 [nginx.snippet](deploy/nginx.snippet)）。
 
 ## 本地探针
 
@@ -54,7 +52,7 @@ go run ./cmd/cos-probe
 
 | 类型 | 浏览器实际请求 | 说明 |
 |------|----------------|------|
-| PDF | 鉴权后返回 **预签名 URL**（`disposition` + `content-type` 均入签）+ 同源 **`/preview/stream`**；前端先 CORS 整包 fetch，失败再走 stream（Bearer），**pdf.js 仅用内存 `data`**，不发 Range | 香港桶勿用 CI doc-preview |
+| PDF | 鉴权后返回 **预签名 URL**（`disposition` + `content-type` 均入签）+ 同源 **`/preview/stream`**；前端先走 stream（Bearer），失败再用预签名 URL 直连 COS 整包 fetch，**pdf.js 仅用内存 `data`**，不发 Range | 香港桶勿用 CI doc-preview |
 | 图片 | 预签名 URL 直连 COS | |
 | Office（pptx/docx） | 预签名 URL + CI 参数 `ci-process=doc-preview`，**iframe** 嵌入万象生成的 HTML | 仍直连 `*.myqcloud.com` |
 
@@ -78,7 +76,7 @@ go run ./cmd/cos-probe
 
 1. **分流（Split Tunnel）**：让 `localhost` / 内网 / CaveClass 部署域名走直连；或仅对 `*.myqcloud.com`、`*.tencentcos.cn` 直连。
 2. 换 **香港或亚太节点** 的 VPN，避免强制经欧美回程。
-3. PDF 加载失败时，在预览里点 **「通过服务器加载」**（调用 `mode=proxy`）；仍失败则 **下载** 后本地查看。
+3. PDF 默认走后端转发，不受 VPN 到 COS 的线路影响；仍然失败再点 **下载** 本地查看。
 4. PPTX 若 iframe 空白：关 VPN 或分流 myqcloud 后刷新；或改为 PDF 资料 / 下载后用 PowerPoint 演示。
 
 ### 腾讯云侧可选优化（运维）
@@ -89,5 +87,6 @@ go run ./cmd/cos-probe
 
 ### API 摘要
 
-- `GET /api/courses/:courseId/resources/:resourceId/preview` — PDF 返回 `{ kind, url, streamUrl }`
+- `GET /api/courses/:courseId/resources/:resourceId/preview` — 返回 `{ kind, url?, streamUrl?, message? }`，只有 PDF 带 `streamUrl`
 - `GET .../preview/stream` — 鉴权后从 COS 流式转发 PDF（不含 COS 签名；前端 fetch 带 Bearer）
+- `GET /api/courses/:courseId/resources/:resourceId/download` — 返回 `{ url, fileName, expiresInSec }`

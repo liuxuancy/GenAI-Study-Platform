@@ -2,8 +2,9 @@ package course
 
 import (
 	"bytes"
-	"mime"
+	"net/http"
 	"path"
+	"slices"
 	"strings"
 
 	"caveclass/internal/platform/cos"
@@ -43,84 +44,110 @@ func normalizeResourceScope(scopeType, chapterKey, sectionKey string) (string, s
 	}
 }
 
-func sniffContentType(filename string, head []byte) string {
-	if len(head) > 512 {
-		head = head[:512]
-	}
-	detected := mime.TypeByExtension(path.Ext(filename))
-	if detected == "" {
-		detected = httpDetectContentType(head)
-	}
-	return detected
+// 文件内容的几种格式。Office 新格式（docx 等）本身就是 zip，旧格式（doc 等）和加密后的新格式是 OLE。
+const (
+	contentFormatPDF      = "pdf"
+	contentFormatImage    = "image"
+	contentFormatZip      = "zip"
+	contentFormatOLE      = "ole"
+	contentFormatRar      = "rar"
+	contentFormatSevenZip = "7z"
+	contentFormatText     = "text"
+	contentFormatUnknown  = "unknown"
+)
+
+// resourceFileType 一种扩展名允许的内容格式，以及存进对象存储的 Content-Type。
+type resourceFileType struct {
+	contentFormats []string
+	mimeType       string // 图片留空，以识别出的为准（把 png 存成 .jpg 很常见）
 }
 
-func httpDetectContentType(head []byte) string {
-	if len(head) == 0 {
-		return "application/octet-stream"
-	}
-	return strings.Split(httpDetect(head), ";")[0]
+var (
+	officeFormats = []string{contentFormatZip, contentFormatOLE}
+	imageType     = resourceFileType{contentFormats: []string{contentFormatImage}}
+	textType      = resourceFileType{contentFormats: []string{contentFormatText}, mimeType: "text/plain"}
+)
+
+// MIME 写死在表里：mime.TypeByExtension 依赖操作系统的登记，换台机器结果可能不同
+var resourceFileTypes = map[string]resourceFileType{
+	"pdf":  {contentFormats: []string{contentFormatPDF}, mimeType: "application/pdf"},
+	"png":  imageType,
+	"jpg":  imageType,
+	"jpeg": imageType,
+	"gif":  imageType,
+	"webp": imageType,
+	"zip":  {contentFormats: []string{contentFormatZip}, mimeType: "application/zip"},
+	"rar":  {contentFormats: []string{contentFormatRar}, mimeType: "application/vnd.rar"},
+	"7z":   {contentFormats: []string{contentFormatSevenZip}, mimeType: "application/x-7z-compressed"},
+	"doc":  {contentFormats: officeFormats, mimeType: "application/msword"},
+	"xls":  {contentFormats: officeFormats, mimeType: "application/vnd.ms-excel"},
+	"ppt":  {contentFormats: officeFormats, mimeType: "application/vnd.ms-powerpoint"},
+	"docx": {contentFormats: officeFormats, mimeType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document"},
+	"xlsx": {contentFormats: officeFormats, mimeType: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"},
+	"pptx": {contentFormats: officeFormats, mimeType: "application/vnd.openxmlformats-officedocument.presentationml.presentation"},
+	"txt":  textType,
+	"md":   textType,
 }
 
-func httpDetect(b []byte) string {
-	// avoid importing net/http in hot path duplication — use bytes prefix checks
-	if len(b) >= 4 && bytes.Equal(b[:4], []byte{0x25, 0x50, 0x44, 0x46}) {
-		return "application/pdf"
+// detectContentFormat 只看文件开头的字节判断格式，不看文件名。
+func detectContentFormat(head []byte) (contentFormat, mimeType string) {
+	switch {
+	case bytes.HasPrefix(head, []byte("PK\x03\x04")), bytes.HasPrefix(head, []byte("PK\x05\x06")), bytes.HasPrefix(head, []byte("PK\x07\x08")):
+		return contentFormatZip, ""
+	case bytes.HasPrefix(head, []byte("\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1")):
+		return contentFormatOLE, ""
+	case bytes.HasPrefix(head, []byte("Rar!\x1A\x07")):
+		return contentFormatRar, ""
+	case bytes.HasPrefix(head, []byte("7z\xBC\xAF\x27\x1C")):
+		return contentFormatSevenZip, ""
 	}
-	if len(b) >= 8 && bytes.Equal(b[:8], []byte{0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A}) {
-		return "image/png"
+	// PDF、图片、文本交给标准库识别
+	detected := http.DetectContentType(head)
+	switch {
+	case detected == "application/pdf":
+		return contentFormatPDF, detected
+	case detected == "image/png", detected == "image/jpeg", detected == "image/gif", detected == "image/webp":
+		return contentFormatImage, detected
+	case strings.HasPrefix(detected, "text/"):
+		return contentFormatText, detected
+	default:
+		return contentFormatUnknown, detected
 	}
-	if len(b) >= 3 && b[0] == 0xFF && b[1] == 0xD8 && b[2] == 0xFF {
-		return "image/jpeg"
-	}
-	if len(b) >= 2 && b[0] == 0x50 && b[1] == 0x4B {
-		return "application/zip"
-	}
-	return "application/octet-stream"
 }
 
+// validateResourceFile 依次检查扩展名、大小、内容格式和扩展名是否相符，返回扩展名和要存的 Content-Type。
 func validateResourceFile(filename string, size int64, head []byte, limits cos.Limits) (ext, mimeType string, err error) {
 	ext = strings.ToLower(strings.TrimPrefix(path.Ext(strings.TrimSpace(filename)), "."))
 	if ext == "" {
 		return "", "", errs.BadRequest("filename must include an allowed extension")
 	}
-	objectKey, keyErr := cos.OriginalObjectKey(1, "x."+ext)
-	if keyErr != nil {
+	fileType, isAllowed := resourceFileTypes[ext]
+	if !isAllowed {
 		return "", "", errs.BadRequest("file type is not allowed")
 	}
-	_ = objectKey
 	if size <= 0 {
 		return "", "", errs.BadRequest("file is empty")
 	}
-	max := maxBytesForExtension(ext, limits)
-	if size > max {
+	if size > maxBytesForExtension(ext, limits) {
 		return "", "", errs.BadRequest("file exceeds size limit")
 	}
-	mimeType = sniffContentType(filename, head)
-	if !mimeMatchesExtension(ext, mimeType) {
+	contentFormat, detectedMimeType := detectContentFormat(head)
+	if !slices.Contains(fileType.contentFormats, contentFormat) {
 		return "", "", errs.BadRequest("file content does not match extension")
 	}
-	return ext, mimeType, nil
+	if fileType.mimeType == "" {
+		return ext, detectedMimeType, nil
+	}
+	return ext, fileType.mimeType, nil
 }
 
-func mimeMatchesExtension(ext, mimeType string) bool {
-	mimeType = strings.ToLower(strings.TrimSpace(mimeType))
-	switch ext {
-	case "pdf":
-		return strings.Contains(mimeType, "pdf") || mimeType == "application/octet-stream"
-	case "png", "jpg", "jpeg", "gif", "webp":
-		return strings.HasPrefix(mimeType, "image/") || mimeType == "application/octet-stream"
-	case "zip", "rar", "7z":
-		return strings.Contains(mimeType, "zip") || strings.Contains(mimeType, "octet-stream") ||
-			strings.Contains(mimeType, "x-rar") || strings.Contains(mimeType, "7z")
-	case "ppt", "pptx", "doc", "docx", "xls", "xlsx":
-		return strings.Contains(mimeType, "officedocument") || strings.Contains(mimeType, "msword") ||
-			strings.Contains(mimeType, "ms-excel") || strings.Contains(mimeType, "ms-powerpoint") ||
-			strings.Contains(mimeType, "octet-stream") || strings.Contains(mimeType, "zip")
-	case "txt", "md":
-		return strings.HasPrefix(mimeType, "text/") || mimeType == "application/octet-stream"
-	default:
-		return false
+// downloadFileName 下载时用的文件名。显示名可以随便改，丢了扩展名就补回来，不然下载后打不开。
+func downloadFileName(row *CourseResource) string {
+	suffix := "." + row.FileExtension
+	if strings.HasSuffix(strings.ToLower(row.DisplayName), strings.ToLower(suffix)) {
+		return row.DisplayName
 	}
+	return row.DisplayName + suffix
 }
 
 func previewKindForResource(row *CourseResource) string {

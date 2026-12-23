@@ -14,6 +14,20 @@ location ^~ /UI/assets/ {
     try_files $uri =404;
 }
 
+# 上传课程资料：nginx 默认只收 1 MB，这里放宽到后端压缩包上限 500 MB 再多一点（改 COS_ARCHIVE_MAX_BYTES 时一起改）。
+# 只放宽老师、学生这两个上传接口；正则 location 优先于下面的 /api/，所以代理配置要重复写一遍。
+location ~ ^/api/(teacher|student)/courses/[0-9]+/resources$ {
+    client_max_body_size 510m;
+    proxy_pass http://127.0.0.1:8080;
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_read_timeout 600s;
+    proxy_send_timeout 600s;
+}
+
 location /api/ {
     proxy_pass http://127.0.0.1:8080;
     proxy_http_version 1.1;

@@ -88,10 +88,7 @@ func (c *Client) PresignedPDFInlineGetURL(ctx context.Context, objectKey, filena
 		ttl = 15 * time.Minute
 	}
 	opt := &tcos.PresignedURLOptions{Query: &url.Values{}}
-	opt.Query.Set(
-		"response-content-disposition",
-		fmt.Sprintf(`inline; filename="%s"`, sanitizeFilename(filename)),
-	)
+	opt.Query.Set("response-content-disposition", buildContentDisposition("inline", filename))
 	opt.Query.Set("response-content-type", "application/pdf")
 	u, err := c.inner.Object.GetPresignedURL(ctx, http.MethodGet, objectKey, c.cfg.SecretID, c.cfg.SecretKey, ttl, opt, false)
 	if err != nil {
@@ -126,13 +123,28 @@ func (c *Client) presignedGetURL(ctx context.Context, objectKey, filename string
 		if attachment {
 			kind = "attachment"
 		}
-		opt.Query.Set("response-content-disposition", fmt.Sprintf(`%s; filename="%s"`, kind, sanitizeFilename(filename)))
+		opt.Query.Set("response-content-disposition", buildContentDisposition(kind, filename))
 	}
 	u, err := c.inner.Object.GetPresignedURL(ctx, http.MethodGet, objectKey, c.cfg.SecretID, c.cfg.SecretKey, ttl, opt, false)
 	if err != nil {
 		return "", err
 	}
 	return u.String(), nil
+}
+
+// buildContentDisposition 文件名写两份：filename 只放 ASCII，给老客户端兜底；filename* 是 UTF-8 编码的完整名字，中文靠它。
+func buildContentDisposition(kind, filename string) string {
+	safeName := sanitizeFilename(filename)
+	asciiName := strings.Map(replaceNonASCII, safeName)
+	encodedName := strings.ReplaceAll(url.QueryEscape(safeName), "+", "%20")
+	return fmt.Sprintf(`%s; filename="%s"; filename*=UTF-8''%s`, kind, asciiName, encodedName)
+}
+
+func replaceNonASCII(char rune) rune {
+	if char < 0x20 || char > 0x7e || char == '\\' {
+		return '_'
+	}
+	return char
 }
 
 func sanitizeFilename(name string) string {

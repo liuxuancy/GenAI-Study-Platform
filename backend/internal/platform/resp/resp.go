@@ -30,6 +30,9 @@ func ToGinHandler(handler HandlerFunc) gin.HandlerFunc {
 			ctx.Abort()
 			return
 		}
+		if ctx.Writer.Written() {
+			return // handler 已经自己写了响应（如重定向），不再追加 JSON
+		}
 		ctx.JSON(http.StatusOK, Result{Code: errs.SystemOK, Msg: "ok", Data: data})
 	}
 }

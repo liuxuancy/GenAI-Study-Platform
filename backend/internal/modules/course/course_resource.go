@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"strings"
@@ -77,7 +76,7 @@ type ResourceDownloadResult struct {
 	ExpiresIn int64  `json:"expiresInSec"`
 }
 
-func (service *Service) requireCOS() (*cos.Client, cos.Limits, error) {
+func (service *Service) requireCOS() (ObjectStorage, cos.Limits, error) {
 	if service.cosClient == nil {
 		return nil, cos.Limits{}, errs.BadRequest("object storage is not configured")
 	}
@@ -295,6 +294,22 @@ func (service *Service) ListStudentCourseResources(ctx context.Context, principa
 	return output, nil
 }
 
+// GetResourceUploadLimit 收文件之前先调用：确认能往这门课传资料，并返回请求体的字节上限。
+func (service *Service) GetResourceUploadLimit(ctx context.Context, principal *access.Principal, courseID int64, isStudentUpload bool) (int64, error) {
+	requireUploader := service.requireTeacherCourse
+	if isStudentUpload {
+		requireUploader = service.requireStudentOwnedCourse
+	}
+	if err := requireUploader(ctx, principal, courseID); err != nil {
+		return 0, err
+	}
+	_, limits, err := service.requireCOS()
+	if err != nil {
+		return 0, err
+	}
+	return limits.GetMaxRequestBytes(), nil
+}
+
 // UploadTeacherCourseResource POST multipart
 func (service *Service) UploadTeacherCourseResource(ctx context.Context, principal *access.Principal, courseID int64, filename string, size int64, reader io.Reader, input UploadCourseResourceInput) (*CourseResourceItem, error) {
 	if err := service.requireTeacherCourse(ctx, principal, courseID); err != nil {
@@ -304,18 +319,26 @@ func (service *Service) UploadTeacherCourseResource(ctx context.Context, princip
 	return service.uploadCourseResource(ctx, principal, courseID, filename, size, reader, input, PublishStatusDraft)
 }
 
-func (service *Service) UploadStudentCourseResource(ctx context.Context, principal *access.Principal, courseID int64, filename string, size int64, reader io.Reader, input UploadCourseResourceInput) (*CourseResourceItem, error) {
+// requireStudentOwnedCourse 学生只能往自己创建的课里传资料。
+func (service *Service) requireStudentOwnedCourse(ctx context.Context, principal *access.Principal, courseID int64) error {
 	if principal.Role != access.RoleStudent {
-		return nil, errs.Forbidden("only students can upload student course resources")
+		return errs.Forbidden("only students can upload student course resources")
 	}
 	var count int64
 	if err := service.database.WithContext(ctx).Raw(
 		`SELECT COUNT(*) FROM course WHERE id = ? AND owner_id = ?`, courseID, principal.UserID,
 	).Scan(&count).Error; err != nil {
-		return nil, err
+		return err
 	}
 	if count == 0 {
-		return nil, errs.NotFound("course not found")
+		return errs.NotFound("course not found")
+	}
+	return nil
+}
+
+func (service *Service) UploadStudentCourseResource(ctx context.Context, principal *access.Principal, courseID int64, filename string, size int64, reader io.Reader, input UploadCourseResourceInput) (*CourseResourceItem, error) {
+	if err := service.requireStudentOwnedCourse(ctx, principal, courseID); err != nil {
+		return nil, err
 	}
 	return service.uploadCourseResource(ctx, principal, courseID, filename, size, reader, input, PublishStatusPublished)
 }
@@ -354,16 +377,18 @@ func (service *Service) uploadCourseResource(ctx context.Context, principal *acc
 		return nil, errs.BadRequest(err.Error())
 	}
 	if err := client.PutReader(ctx, objectKey, mimeType, stream, size); err != nil {
-		return nil, errs.Internal(errors.New("upload to object storage failed"))
+		// 报错不代表没存进去（比如存完了但响应超时），所以也清理一次
+		deleteUnreferencedObject(ctx, client, objectKey)
+		return nil, errs.Internal(fmt.Errorf("upload to object storage: %w", err))
 	}
 	storedSize, exists, err := client.Head(ctx, objectKey)
-	if err != nil || !exists {
-		_ = client.Delete(ctx, objectKey)
-		return nil, errs.Internal(errors.New("upload verification failed"))
+	if err != nil {
+		deleteUnreferencedObject(ctx, client, objectKey)
+		return nil, errs.Internal(fmt.Errorf("verify uploaded object: %w", err))
 	}
-	if storedSize > 0 && storedSize != size {
-		_ = client.Delete(ctx, objectKey)
-		return nil, errs.Internal(errors.New("upload size mismatch"))
+	if !exists || storedSize != size {
+		deleteUnreferencedObject(ctx, client, objectKey)
+		return nil, errs.Internal(fmt.Errorf("uploaded object mismatch: exists=%t stored=%d expected=%d", exists, storedSize, size))
 	}
 	displayName := strings.TrimSpace(input.DisplayName)
 	if displayName == "" {
@@ -390,7 +415,7 @@ func (service *Service) uploadCourseResource(ctx context.Context, principal *acc
 		UpdatedAt:        now,
 	}
 	if err := service.database.WithContext(ctx).Create(&row).Error; err != nil {
-		_ = client.Delete(ctx, objectKey)
+		deleteUnreferencedObject(ctx, client, objectKey)
 		logs.CtxError(ctx, "[UploadTeacherCourseResource] failed, err: %v", err)
 		return nil, err
 	}
@@ -508,7 +533,7 @@ func (service *Service) DeleteTeacherCourseResource(ctx context.Context, princip
 		return err
 	}
 	if service.cosClient != nil {
-		_ = service.cosClient.Delete(ctx, row.ObjectKey)
+		deleteUnreferencedObject(ctx, service.cosClient, row.ObjectKey)
 	}
 	logs.CtxInfo(ctx, "[DeleteTeacherCourseResource] done: course_id=%d resource_id=%d", courseID, resourceID)
 	return nil
@@ -542,7 +567,7 @@ func (service *Service) GetCourseResourcePreview(ctx context.Context, principal 
 		if previewTTL < 30*time.Minute {
 			previewTTL = 30 * time.Minute
 		}
-		url, err := client.PresignedPDFInlineGetURL(ctx, row.ObjectKey, row.DisplayName, previewTTL)
+		url, err := client.PresignedPDFInlineGetURL(ctx, row.ObjectKey, downloadFileName(row), previewTTL)
 		if err != nil {
 			logs.CtxError(ctx, "[GetCourseResourcePreview] failed, err: %v", err)
 			return nil, errs.Internal(fmt.Errorf("presign pdf preview: %w", err))
@@ -552,7 +577,7 @@ func (service *Service) GetCourseResourcePreview(ctx context.Context, principal 
 			URL:       url,
 			StreamURL: courseResourcePreviewStreamPath(courseID, resourceID),
 		}
-		logs.CtxInfo(ctx, "[GetCourseResourcePreview] done: resource_id=%d resp=%+v", resourceID, output)
+		logs.CtxInfo(ctx, "[GetCourseResourcePreview] done: resource_id=%d kind=%s", resourceID, output.Kind)
 		return output, nil
 	case "image":
 		client, _, err := service.requireCOS()
@@ -560,13 +585,13 @@ func (service *Service) GetCourseResourcePreview(ctx context.Context, principal 
 			logs.CtxError(ctx, "[GetCourseResourcePreview] failed, err: %v", err)
 			return nil, err
 		}
-		url, err := client.PresignedInlineGetURL(ctx, row.ObjectKey, row.DisplayName, limits.PresignTTL)
+		url, err := client.PresignedInlineGetURL(ctx, row.ObjectKey, downloadFileName(row), limits.PresignTTL)
 		if err != nil {
 			logs.CtxError(ctx, "[GetCourseResourcePreview] failed, err: %v", err)
 			return nil, errs.Internal(fmt.Errorf("presign preview: %w", err))
 		}
 		output := &ResourcePreviewResult{Kind: kind, URL: url}
-		logs.CtxInfo(ctx, "[GetCourseResourcePreview] done: resource_id=%d resp=%+v", resourceID, output)
+		logs.CtxInfo(ctx, "[GetCourseResourcePreview] done: resource_id=%d kind=%s", resourceID, output.Kind)
 		return output, nil
 	case "office":
 		if limits.DocPreviewEnabled {
@@ -581,21 +606,21 @@ func (service *Service) GetCourseResourcePreview(ctx context.Context, principal 
 				return nil, errs.Internal(fmt.Errorf("presign doc preview: %w", err))
 			}
 			output := &ResourcePreviewResult{Kind: "iframe", URL: url}
-			logs.CtxInfo(ctx, "[GetCourseResourcePreview] done: resource_id=%d resp=%+v", resourceID, output)
+			logs.CtxInfo(ctx, "[GetCourseResourcePreview] done: resource_id=%d kind=%s", resourceID, output.Kind)
 			return output, nil
 		}
 		output := &ResourcePreviewResult{
 			Kind:    "unsupported",
 			Message: "当前文件暂不支持在线预览，请下载查看",
 		}
-		logs.CtxInfo(ctx, "[GetCourseResourcePreview] done: resource_id=%d resp=%+v", resourceID, output)
+		logs.CtxInfo(ctx, "[GetCourseResourcePreview] done: resource_id=%d kind=%s", resourceID, output.Kind)
 		return output, nil
 	default:
 		output := &ResourcePreviewResult{
 			Kind:    "unsupported",
 			Message: "当前文件暂不支持在线预览，请下载查看",
 		}
-		logs.CtxInfo(ctx, "[GetCourseResourcePreview] done: resource_id=%d resp=%+v", resourceID, output)
+		logs.CtxInfo(ctx, "[GetCourseResourcePreview] done: resource_id=%d kind=%s", resourceID, output.Kind)
 		return output, nil
 	}
 }
@@ -650,7 +675,7 @@ func (service *Service) GetCourseResourceDownload(ctx context.Context, principal
 		logs.CtxError(ctx, "[GetCourseResourceDownload] failed, err: %v", err)
 		return nil, err
 	}
-	url, err := client.PresignedGetURL(ctx, row.ObjectKey, row.DisplayName, limits.PresignTTL)
+	url, err := client.PresignedGetURL(ctx, row.ObjectKey, downloadFileName(row), limits.PresignTTL)
 	if err != nil {
 		logs.CtxError(ctx, "[GetCourseResourceDownload] failed, err: %v", err)
 		return nil, errs.Internal(fmt.Errorf("presign download: %w", err))
@@ -661,9 +686,10 @@ func (service *Service) GetCourseResourceDownload(ctx context.Context, principal
 	}
 	output := &ResourceDownloadResult{
 		URL:       url,
-		FileName:  row.DisplayName,
+		FileName:  downloadFileName(row),
 		ExpiresIn: ttlSec,
 	}
-	logs.CtxInfo(ctx, "[GetCourseResourceDownload] done: resource_id=%d resp=%+v", resourceID, output)
+	// 签名链接等于临时密码，不写进日志
+	logs.CtxInfo(ctx, "[GetCourseResourceDownload] done: resource_id=%d expires_in=%d", resourceID, output.ExpiresIn)
 	return output, nil
 }

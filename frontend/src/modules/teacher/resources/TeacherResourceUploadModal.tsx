@@ -26,6 +26,7 @@ interface QueueItem {
   percent: number
   status: 'pending' | 'uploading' | 'done' | 'error'
   error?: string
+  createdId?: number // 已经传上去的资料 ID，重试时不再传第二遍
 }
 
 function parseScope(value: string): {
@@ -78,13 +79,24 @@ export function TeacherResourceUploadModal({ open, courseId, content, onClose, o
     if (scopeType !== 'course') form.append('chapterKey', chapterKey)
     if (scopeType === 'section') form.append('sectionKey', sectionKey)
 
-    setQueue((q) => q.map((row) => (row.uid === item.uid ? { ...row, status: 'uploading', percent: 0 } : row)))
+    setQueue((q) =>
+      q.map((row) =>
+        row.uid === item.uid
+          ? { ...row, status: 'uploading', percent: item.createdId ? 100 : 0, error: undefined }
+          : row,
+      ),
+    )
     try {
-      const created = await uploadTeacherCourseResource(courseId, form, (percent) => {
-        setQueue((q) => q.map((row) => (row.uid === item.uid ? { ...row, percent } : row)))
-      })
+      let resourceId = item.createdId
+      if (!resourceId) {
+        const created = await uploadTeacherCourseResource(courseId, form, (percent) => {
+          setQueue((q) => q.map((row) => (row.uid === item.uid ? { ...row, percent } : row)))
+        })
+        resourceId = created.id
+        setQueue((q) => q.map((row) => (row.uid === item.uid ? { ...row, createdId: created.id } : row)))
+      }
       if (publishOnUpload === 'published') {
-        await publishTeacherCourseResource(courseId, created.id, true)
+        await publishTeacherCourseResource(courseId, resourceId, true)
       }
       setQueue((q) => q.map((row) => (row.uid === item.uid ? { ...row, status: 'done', percent: 100 } : row)))
     } catch (error) {
@@ -158,7 +170,10 @@ export function TeacherResourceUploadModal({ open, courseId, content, onClose, o
                   {row.file.name}
                 </span>
                 {row.status === 'uploading' ? (
-                  <span className={styles.queuePct}>{row.percent}%</span>
+                  <span className={styles.queuePct}>
+                    {/* 100% 只表示发给了后端，后端还要转存到对象存储 */}
+                    {row.percent >= 100 ? t('courseResources.uploadModal.processing') : `${row.percent}%`}
+                  </span>
                 ) : null}
               </div>
               {row.status === 'uploading' || row.percent > 0 ? (

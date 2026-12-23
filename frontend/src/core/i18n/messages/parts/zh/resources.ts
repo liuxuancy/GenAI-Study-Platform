@@ -79,6 +79,7 @@ export const zhResources: MessageTree = {
       selectChapter: '请选择章节',
       selectSection: '请选择小节',
       pickFiles: '请先选择文件',
+      processing: '处理中…',
       uploadDone: '上传完成',
       partialFailed: '部分文件上传失败，请查看下方错误说明后重试',
       uploadFailed: '上传失败',

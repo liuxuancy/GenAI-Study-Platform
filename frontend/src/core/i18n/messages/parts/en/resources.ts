@@ -80,6 +80,7 @@ export const enResources: MessageTree = {
       selectChapter: 'Choose a chapter',
       selectSection: 'Choose a section',
       pickFiles: 'Choose at least one file',
+      processing: 'Processing…',
       uploadDone: 'Upload complete',
       partialFailed: 'Some uploads failed. See errors below and try again.',
       uploadFailed: 'Upload failed',

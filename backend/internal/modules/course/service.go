@@ -23,7 +23,7 @@ type Service struct {
 	database  *gorm.DB
 	ai        *ai.Service
 	aiBase    llm.Config
-	cosClient *cos.Client
+	cosClient ObjectStorage
 	cosLimits cos.Limits
 }
 
@@ -43,7 +43,7 @@ func (service *Service) UseAI(aiService *ai.Service) {
 }
 
 // UseCOS 注入腾讯云 COS 客户端；未配置时上传接口返回明确错误。
-func (service *Service) UseCOS(client *cos.Client, limits cos.Limits) {
+func (service *Service) UseCOS(client ObjectStorage, limits cos.Limits) {
 	service.cosClient = client
 	service.cosLimits = limits
 }
